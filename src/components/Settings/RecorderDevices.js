@@ -62,7 +62,24 @@ function getSystemHealthBlock(serialPort) {
 
 function getReportedFirmware(serialPort, status) {
   const config = serialPort?.config;
+  const configMac = normalizeMac(config?.data?.mc);
+  if (configMac && configMac !== normalizeMac(getRecorderMac(serialPort, status))) return status?.firmware;
   return config?.data?.fw || config?.general?.data?.fw || config?.other?.data?.fw || status?.firmware;
+}
+
+function getRecorderMac(telemetry, status) {
+  if (telemetry?.mac !== undefined) return telemetry.mac;
+  const observations = [telemetry?.short, telemetry?.config, telemetry?.health?.system,
+    telemetry?.health?.recording, telemetry?.health?.legacy, telemetry?.health];
+  return observations
+    .filter((entry) => entry?.data?.mc)
+    .sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0))[0]?.data.mc
+    || status?.mac || status?.config?.mac;
+}
+
+function getStatusForMac(telemetry, status) {
+  const mac = getRecorderMac(telemetry, status);
+  return status?.mac && normalizeMac(status.mac) !== normalizeMac(mac) ? {} : (status || {});
 }
 
 const RecorderDevices = ({ enabled }) => {
@@ -281,6 +298,7 @@ const RecorderDevices = ({ enabled }) => {
         setSerialData(prev => ({
           ...prev,
           [port]: {
+            mac: data.mac,
             short: data.short,
             health: data.health,
             config: data.config,
@@ -353,10 +371,11 @@ const RecorderDevices = ({ enabled }) => {
               const port = msg.port;
               const messageType = jsonData.ty; // Type: "short", "performance", or "config"
               // Merge with existing data to preserve all information
-              const existing = statusByPort[port] || {};
-              
-              // Initialize status object with existing data
+              const previous = statusByPort[port] || {};
+              const mac = normalizeMac(jsonData.mc);
+              const existing = mac && previous.mac && mac !== normalizeMac(previous.mac) ? {} : previous;
               const status = { ...existing };
+              if (mac) status.mac = mac;
               
               // Handle SHORT message (sent every 5 seconds)
               if (messageType === 'short') {
@@ -376,7 +395,6 @@ const RecorderDevices = ({ enabled }) => {
                 if (jsonData.dy !== undefined) status.audio.currentDynamic = jsonData.dy;
                 
                 // Network info
-                if (jsonData.mc !== undefined) status.mac = jsonData.mc;
                 if (jsonData.ip !== undefined) status.ip = jsonData.ip;
                 if (jsonData.wi !== undefined) {
                   // Convert string "true"/"false" to boolean
@@ -446,7 +464,6 @@ const RecorderDevices = ({ enabled }) => {
               
               // Handle CONFIG message (sent on device start or settings change)
               if (messageType === 'config') {
-                if (jsonData.mc !== undefined) status.mac = jsonData.mc;
                 if (jsonData.fw !== undefined) status.firmware = jsonData.fw;
                 if (jsonData.ho !== undefined) status.host = jsonData.ho;
                 if (jsonData.po !== undefined) status.hostPort = jsonData.po;
@@ -1011,7 +1028,8 @@ const RecorderDevices = ({ enabled }) => {
     }
   }, []);
 
-  const reportedFirmware = getReportedFirmware(serialData[flashModal.port], deviceStatus[flashModal.port]);
+  const flashTelemetry = serialData[flashModal.port];
+  const reportedFirmware = getReportedFirmware(flashTelemetry, getStatusForMac(flashTelemetry, deviceStatus[flashModal.port]));
   const detectedFlashDeviceType = typeof reportedFirmware === 'string'
     ? reportedFirmware.trim().match(/^(echo|tango)-v?\d/i)?.[1].toLowerCase()
     : undefined;
@@ -1134,8 +1152,7 @@ const RecorderDevices = ({ enabled }) => {
   const recorderIdentity = new Map(Array.from(new Set([...devices.map(({ port }) => port), ...monitoredPorts]), (port) => {
     const telemetry = serialData[port];
     const status = deviceStatus[port];
-    const macAddress = telemetry?.short?.data?.mc || telemetry?.config?.data?.mc
-      || getSystemHealthBlock(telemetry)?.mc || status?.mac || status?.config?.mac;
+    const macAddress = getRecorderMac(telemetry, status);
     const mac = normalizeMac(macAddress);
     const channel = mac && channels.find((item) =>
       normalizeMac(item.mac) === mac || normalizeMac(item.mac_address) === mac);
@@ -1381,8 +1398,8 @@ const RecorderDevices = ({ enabled }) => {
               const primaryWifi = wifiNetworks.length > 0 && typeof wifiNetworks[0]?.ssid === 'string' ? wifiNetworks[0].ssid : '';
               const description = device.description || port.description || '';
 
-              const status = deviceStatus[device.port] || {};
               const telemetry = serialData[device.port];
+              const status = getStatusForMac(telemetry, deviceStatus[device.port]);
               const short = telemetry?.short?.data;
               const system = getSystemHealthBlock(telemetry);
               const reportedFirmware = getReportedFirmware(telemetry, status);
@@ -1841,7 +1858,6 @@ const RecorderDevices = ({ enabled }) => {
                         }));
                         // Fetch reboot history and serial data when expanding
                         if (isExpanding) {
-                          const macAddress = status.mac || status.config?.mac;
                           fetchRebootHistory(device.port, macAddress);
                           fetchSerialData(device.port);
                         }
