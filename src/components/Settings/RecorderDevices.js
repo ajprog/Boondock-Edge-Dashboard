@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { LocalRecorder } from './localRecorder';
 import api from '../../utils/apiClient';
 import cardStyles from '../ui/Card.module.css';
 import formStyles from '../ui/Form.module.css';
@@ -82,9 +83,22 @@ function getStatusForMac(telemetry, status) {
   return status?.mac && normalizeMac(status.mac) !== normalizeMac(mac) ? {} : (status || {});
 }
 
+// Remount on source changes so pending server requests cannot populate local cards.
 const RecorderDevices = ({ enabled }) => {
+  const [local, setLocal] = useState(false);
+  return <RecorderSession key={String(local)} enabled={enabled} local={local} setLocal={setLocal} />;
+};
+
+const RecorderSession = ({ enabled, local, setLocal }) => {
+  const [sessions] = useState(() => new Map());
+  const nextId = useRef(1);
+  const active = useRef(false);
+  const [wifi, setWifi] = useState(null);
+  const wifiDialog = useRef(null);
+  const unsupported = !window.isSecureContext ? 'Local USB requires HTTPS or localhost.'
+    : !navigator.serial ? 'Use a browser with Web Serial support, such as desktop Chrome or Edge.' : '';
   const [inventory, setDevices] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!local);
   const [error, setError] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
   const [notification, setNotification] = useState(null);
@@ -122,6 +136,61 @@ const RecorderDevices = ({ enabled }) => {
   const firmwareEditDialogRef = useRef(null);
   const serialLogRef = useRef(null);
   const followSerialLogRef = useRef(true);
+
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+      sessions.forEach(session => session.close());
+      sessions.clear();
+    };
+  }, [sessions]);
+
+  const updatePorts = () => {
+    const ports = [...sessions.keys()];
+    setDevices(ports.map(port => ({ port, status: 'available' })));
+    setMonitoredPorts(ports);
+  };
+
+  const disconnect = port => {
+    const session = sessions.get(port);
+    if (!session) return;
+    sessions.delete(port);
+    setSelectedPorts(prev => prev.filter(p => p !== port));
+    session.close();
+    updatePorts();
+  };
+
+  const connect = async () => {
+    setError(null);
+    setRefreshing(true);
+    try {
+      const device = await navigator.serial.requestPort();
+      if (!active.current) return;
+      if ([...sessions.values()].some(session => session.device === device)) {
+        throw new Error('This USB device is already connected.');
+      }
+      const port = 'Local USB ' + nextId.current++;
+      const session = new LocalRecorder(port, device, disconnect);
+      await session.open();
+      if (!active.current) return session.close();
+      if (!session.reader) throw new Error('USB recorder disconnected.');
+      if (!sessions.size) setSelectedPorts([port]);
+      sessions.set(port, session);
+      updatePorts();
+    } catch (err) {
+      if (err.name !== 'NotFoundError') setError(err.message);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const send = useCallback(async ({ ports, command }) => {
+    if (!local) return api.post('/recorders/monitor/send', { ports, command });
+    const sent = await Promise.allSettled(ports.map(async port => sessions.get(port).send(command)));
+    const results = Object.fromEntries(ports.map((port, i) => [port, sent[i].status === 'fulfilled']));
+    return { data: { results, total_count: ports.length, success_count: Object.values(results).filter(Boolean).length } };
+  }, [local, sessions]);
 
   const setDeviceBusyState = useCallback((port, action) => {
     setDeviceBusy((prev) => ({ ...prev, [port]: action }));
@@ -334,39 +403,51 @@ const RecorderDevices = ({ enabled }) => {
   }, [enabled]);
 
   useEffect(() => {
-    fetchDevices();
-    fetchAllSerialPorts();
     fetchFirmwares();
     fetchChannels();
+    if (local) return;
+    fetchDevices();
+    fetchAllSerialPorts();
     fetchRebootCounts();
-  }, [fetchDevices, fetchAllSerialPorts, fetchFirmwares, fetchChannels, fetchRebootCounts]);
+  }, [local, fetchDevices, fetchAllSerialPorts, fetchFirmwares, fetchChannels, fetchRebootCounts]);
 
   const fetchMonitorMessages = useCallback(async () => {
     if (!enabled) {
       return;
     }
     try {
-      const ports = devices.map(({ port }) => port).filter(Boolean);
-      const requestedPorts = ports.length ? ports : [undefined];
-      const responses = await Promise.allSettled(requestedPorts.map((port) =>
-        api.get('/recorders/monitor/messages', { params: { port, limit: 100 } })
-      ));
-      if (responses.every(({ status }) => status === 'rejected')) return;
-      const messages = responses.flatMap((response) =>
-        response.status === 'fulfilled' ? (response.value.data?.messages || []) : []
-      );
-      const failedPorts = new Set(requestedPorts.filter((_, index) => responses[index].status === 'rejected'));
-      setMonitorMessages((previous) => [...previous.filter(({ port }) => failedPorts.has(port)), ...messages]
-        .sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || '')));
-      
+      let messages;
+      if (local) {
+        const recorders = [...sessions.values()];
+        setSerialData(Object.fromEntries(recorders.map(r => [r.port, r.telemetry])));
+        setMonitorMessages(recorders.flatMap(r => r.messages).sort((a, b) => a.timestamp.localeCompare(b.timestamp)));
+        // Feed the latest complete blocks through the same card status parser as Edge.
+        messages = recorders.flatMap(({ port, telemetry: t }) =>
+          [t.config, t.health?.system, t.health?.recording, t.short].filter(Boolean)
+            .map(entry => ({ port, data: entry.data })));
+      } else {
+        const ports = devices.map(({ port }) => port).filter(Boolean);
+        const requestedPorts = ports.length ? ports : [undefined];
+        const responses = await Promise.allSettled(requestedPorts.map((port) =>
+          api.get('/recorders/monitor/messages', { params: { port, limit: 100 } })
+        ));
+        if (responses.every(({ status }) => status === 'rejected')) return;
+        messages = responses.flatMap((response) =>
+          response.status === 'fulfilled' ? (response.value.data?.messages || []) : []
+        );
+        const failedPorts = new Set(requestedPorts.filter((_, index) => responses[index].status === 'rejected'));
+        setMonitorMessages((previous) => [...previous.filter(({ port }) => failedPorts.has(port)), ...messages]
+          .sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || '')));
+      }
+
       // Parse JSON messages to extract device status (handles new message types: short, performance, config)
       const statusByPort = {};
       messages.forEach(msg => {
         try {
           // Try to parse JSON from the message
-          const jsonMatch = msg.message.match(/\{[\s\S]*\}/);
-          if (jsonMatch) {
-            const jsonData = JSON.parse(jsonMatch[0]);
+          const jsonMatch = msg.message?.match(/\{[\s\S]*\}/);
+          if (local || jsonMatch) {
+            const jsonData = local ? msg.data : JSON.parse(jsonMatch[0]);
             if (jsonData && typeof jsonData === 'object') {
               const port = msg.port;
               const messageType = jsonData.ty; // Type: "short", "performance", or "config"
@@ -507,7 +588,7 @@ const RecorderDevices = ({ enabled }) => {
       
       // Update device status, keeping existing status if no new data
       setDeviceStatus(prev => {
-        const updated = { ...prev };
+        const updated = local ? {} : { ...prev };
         Object.keys(statusByPort).forEach(port => {
           updated[port] = statusByPort[port];
         });
@@ -535,7 +616,7 @@ const RecorderDevices = ({ enabled }) => {
       // Silently fail - monitoring might not be active
       console.debug('Failed to fetch monitor messages:', err);
     }
-  }, [enabled, devices]);
+  }, [enabled, devices, local, sessions]);
 
   const fetchMonitorStatus = useCallback(async () => {
     if (!enabled) {
@@ -557,13 +638,14 @@ const RecorderDevices = ({ enabled }) => {
   // Keep the serial command targets in sync with the attached recorders.
   useEffect(() => {
     if (!enabled) return;
+    if (local) return;
     const ports = devices.map((d) => d.port).filter(Boolean);
     setSelectedPorts((previous) => {
       const attached = previous.filter((port) => ports.includes(port));
       if (previous.length === attached.length && attached.length) return previous;
       return attached.length ? attached : ports;
     });
-  }, [enabled, devices, selectedPorts.length]);
+  }, [enabled, local, devices, selectedPorts.length]);
 
   const handleSendCommand = useCallback(async () => {
     if (!commandInput.trim() || selectedPorts.length === 0) {
@@ -573,7 +655,7 @@ const RecorderDevices = ({ enabled }) => {
 
     setSendingCommand(true);
     try {
-      const response = await api.post(`/recorders/monitor/send`, {
+      const response = await send({
         command: commandInput.trim(),
         ports: selectedPorts
       });
@@ -597,7 +679,7 @@ const RecorderDevices = ({ enabled }) => {
     } finally {
       setSendingCommand(false);
     }
-  }, [commandInput, selectedPorts]);
+  }, [commandInput, selectedPorts, send]);
 
   const handleReset = useCallback(async () => {
     if (monitoredPorts.length === 0) {
@@ -607,6 +689,15 @@ const RecorderDevices = ({ enabled }) => {
 
     setResetting(true);
     try {
+      if (local) {
+        const results = await Promise.allSettled([...sessions.values()].map(async session => {
+          try { await session.restart(); }
+          catch (err) { session.onDisconnect(); throw err; }
+        }));
+        if (results.some(result => result.status === 'rejected')) throw new Error();
+        setNotification({ type: 'success', text: 'Local USB monitoring restarted.' });
+        return;
+      }
       const response = await api.post(`/recorders/monitor/reset`);
       const successCount = response.data?.success_count || 0;
       const totalCount = response.data?.total_count || 0;
@@ -622,7 +713,7 @@ const RecorderDevices = ({ enabled }) => {
     } finally {
       setResetting(false);
     }
-  }, [monitoredPorts.length]);
+  }, [monitoredPorts.length, local, sessions]);
 
   const handleCliMode = useCallback(async () => {
     if (selectedPorts.length === 0) {
@@ -636,7 +727,7 @@ const RecorderDevices = ({ enabled }) => {
 
     setSendingCommand(true);
     try {
-      const response = await api.post(`/recorders/monitor/send`, {
+      const response = await send({
         command: command,
         ports: selectedPorts
       });
@@ -666,7 +757,7 @@ const RecorderDevices = ({ enabled }) => {
     } finally {
       setSendingCommand(false);
     }
-  }, [selectedPorts, cliModeEnabled]);
+  }, [selectedPorts, cliModeEnabled, send]);
 
   const handleAutoConfig = useCallback(async () => {
     if (selectedPorts.length === 0) {
@@ -676,6 +767,16 @@ const RecorderDevices = ({ enabled }) => {
 
     setSendingCommand(true);
     try {
+      if (local) {
+        const { data } = await api.get('/settings/wifi');
+        if (!data.ssid || !data.host_ip || !data.host_port) {
+          setNotification({ type: 'error', text: 'Set the SSID and host in Wi-Fi settings first.' });
+          return;
+        }
+        setWifi({ ssid: data.ssid, host_ip: data.host_ip, host_port: data.host_port, ports: selectedPorts });
+        wifiDialog.current?.showModal();
+        return;
+      }
       const response = await api.post(`/recorders/monitor/autoconfig`, {
         ports: selectedPorts,
         command_interval: 2.5,
@@ -705,7 +806,22 @@ const RecorderDevices = ({ enabled }) => {
     } finally {
       setSendingCommand(false);
     }
-  }, [selectedPorts]);
+  }, [selectedPorts, local]);
+
+  const configureLocal = async event => {
+    event.preventDefault();
+    const password = event.currentTarget.elements.password.value;
+    wifiDialog.current.close();
+    setSendingCommand(true);
+    try {
+      const results = await Promise.allSettled(wifi.ports.map(async port => sessions.get(port).configure(wifi, password)));
+      const count = results.filter(result => result.status === 'fulfilled').length;
+      setNotification({ type: count === results.length ? 'success' : 'error',
+        text: `Auto Config commands sent to ${count}/${results.length} USB devices.` });
+    } finally {
+      setSendingCommand(false);
+    }
+  };
 
   const handleReboot = useCallback(async () => {
     if (selectedPorts.length === 0) {
@@ -715,7 +831,7 @@ const RecorderDevices = ({ enabled }) => {
 
     setSendingCommand(true);
     try {
-      const response = await api.post(`/recorders/monitor/send`, {
+      const response = await send({
         command: 'reboot',
         ports: selectedPorts
       });
@@ -734,7 +850,7 @@ const RecorderDevices = ({ enabled }) => {
     } finally {
       setSendingCommand(false);
     }
-  }, [selectedPorts]);
+  }, [selectedPorts, send]);
 
   const handleRefreshDeviceData = useCallback(async () => {
     if (selectedPorts.length === 0) {
@@ -745,7 +861,7 @@ const RecorderDevices = ({ enabled }) => {
     setSendingCommand(true);
     try {
       // Send "config ?" command first
-      await api.post(`/recorders/monitor/send`, {
+      await send({
         command: 'config ?',
         ports: selectedPorts
       });
@@ -755,7 +871,7 @@ const RecorderDevices = ({ enabled }) => {
       // Wait 5 seconds then send "health ?" command
       setTimeout(async () => {
         try {
-          const response = await api.post(`/recorders/monitor/send`, {
+          const response = await send({
             command: 'health ?',
             ports: selectedPorts
           });
@@ -780,7 +896,7 @@ const RecorderDevices = ({ enabled }) => {
       setNotification({ type: 'error', text: message });
       setSendingCommand(false);
     }
-  }, [selectedPorts]);
+  }, [selectedPorts, send]);
 
   useEffect(() => {
     if (!enabled) {
@@ -795,6 +911,10 @@ const RecorderDevices = ({ enabled }) => {
     // Start polling for messages and status; keep all device cards updating (no need to expand)
     setMessagesPolling(true);
     fetchMonitorMessages();
+    if (local) {
+      const timer = setInterval(fetchMonitorMessages, 500);
+      return () => clearInterval(timer);
+    }
     fetchMonitorStatus();
     // Fetch serial data for all devices immediately so cards show stats as soon as you're on Settings > Devices
     devices.forEach((device) => {
@@ -817,7 +937,7 @@ const RecorderDevices = ({ enabled }) => {
         messagesPollTimerRef.current = null;
       }
     };
-  }, [enabled, fetchAllSerialPorts, fetchMonitorMessages, fetchMonitorStatus, fetchSerialData, devices]);
+  }, [enabled, local, fetchAllSerialPorts, fetchMonitorMessages, fetchMonitorStatus, fetchSerialData, devices]);
 
 
   const handleRefresh = async () => {
@@ -1047,11 +1167,25 @@ const RecorderDevices = ({ enabled }) => {
     }
 
     setFlashModal((prev) => ({ ...prev, flashing: true, error: null }));
-    setFlashProgress({ status: 'not_started', progress: 0, message: 'Starting flash operation...', output: '' });
+    setFlashProgress({ status: local ? 'running' : 'not_started', progress: 0,
+      message: local ? 'Downloading firmware from Edge…' : 'Starting flash operation...', output: '' });
     setDeviceBusyState(flashModal.port, 'flash');
 
     try {
-      const response = await api.post(`/recorders/flash`, {
+      if (local) {
+        const session = sessions.get(flashModal.port);
+        if (!session) throw new Error('USB recorder disconnected.');
+        try {
+          await session.flash(selectedFlashFirmware.id, (progress, message) =>
+            setFlashProgress({ status: 'running', progress, message }));
+        } finally {
+          if (!session.reader) disconnect(session.port);
+        }
+        setFlashProgress({ status: 'completed', progress: 100, message: 'Firmware flashed successfully.' });
+        clearDeviceBusyState(flashModal.port);
+        return;
+      }
+      await api.post(`/recorders/flash`, {
         port: flashModal.port,
         firmware_id: selectedFlashFirmware.id
       });
@@ -1059,7 +1193,7 @@ const RecorderDevices = ({ enabled }) => {
       // Start polling for progress
       startProgressPolling(flashModal.port);
     } catch (err) {
-      const message = err.response?.data?.message || 'Failed to start flash operation.';
+      const message = err.response?.data?.message || (local && err.message) || 'Failed to start flash operation.';
       setFlashModal((prev) => ({ ...prev, flashing: false, error: message }));
       setFlashProgress({ status: 'failed', progress: 0, message: message, output: '' });
       setNotification({ type: 'error', text: message });
@@ -1067,6 +1201,16 @@ const RecorderDevices = ({ enabled }) => {
       stopProgressPolling();
     }
   };
+
+  useEffect(() => {
+    if (!local || flashProgress.status !== 'running') return;
+    const warn = event => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [local, flashProgress.status]);
 
   const handleCloseFlashModal = () => {
     stopProgressPolling();
@@ -1175,19 +1319,51 @@ const RecorderDevices = ({ enabled }) => {
           <div>
             <h2 className="pageTitle">Boondock Edge Recorders</h2>
             <p className="mutedText smallText">
-              Enumerate Boondock Edge Devices over Serial Port.
+              {local ? 'Keep this page open while using local USB.' : 'Enumerate Boondock Edge Devices over Serial Port.'}
             </p>
           </div>
         </div>
-        <button
+        {local ? (
+          <button onClick={connect} disabled={Boolean(unsupported) || refreshing || resetting || sendingCommand}
+            className={`${buttonStyles.button} ${buttonStyles.primary} ${buttonStyles.medium}`}>
+            <Usb className="iconSmall" /> Connect USB Device
+          </button>
+        ) : <button
           onClick={handleRefresh}
           disabled={refreshing || loading}
           className={`${buttonStyles.button} ${buttonStyles.primary} ${buttonStyles.medium}`}
         >
           <RefreshCw className={`iconSmall ${refreshing ? 'spin' : ''}`} />
           {refreshing ? 'Scanning…' : 'Refresh'}
-        </button>
+        </button>}
       </div>
+      <div className="rowWrap" role="group" aria-label="USB Connection">
+        <strong>USB Connection</strong>
+        {['Edge Server', 'Local Computer'].map((label, index) => (
+          <label key={label} className={formStyles.checkbox}>
+            <input type="radio" name="usb-source" checked={local === Boolean(index)}
+              disabled={sendingCommand || resetting || (local && refreshing) || flashModal.open || checkingFirmware}
+              onChange={() => setLocal(Boolean(index))} />
+            {label}
+          </label>
+        ))}
+      </div>
+      {local && unsupported && <div role="alert" className={noticeStyles.warning}>{unsupported}</div>}
+      {local && (
+        <dialog ref={wifiDialog} className={modalStyles.dialog} onClose={() => setWifi(null)}>
+          {wifi && <form className={modalStyles.body} onSubmit={configureLocal}>
+            <h3>Auto Config</h3>
+            <p>Configure {wifi.ports.join(', ')} for {wifi.ssid} and {wifi.host_ip}:{wifi.host_port}, save and reboot.</p>
+            <label>Wi-Fi password
+              <input className={formStyles.input} name="password" type="password" required autoComplete="off" />
+            </label>
+            <div className="rowWrap">
+              <button type="button" className={buttonStyles.button} onClick={() => wifiDialog.current.close()}>Cancel</button>
+              <button className={`${buttonStyles.button} ${buttonStyles.primary}`}>Configure</button>
+            </div>
+          </form>}
+        </dialog>
+      )}
 
       {!enabled && (
         <div className="row">
@@ -1208,7 +1384,7 @@ const RecorderDevices = ({ enabled }) => {
       )}
 
       {notification && (
-        <div className={`${noticeStyles.notice} ${noticeStyles.error}`}>
+        <div className={`${noticeStyles.notice} ${noticeStyles[notification.type]}`}>
           {notification.text}
         </div>
       )}
@@ -1248,7 +1424,7 @@ const RecorderDevices = ({ enabled }) => {
               </button>
               <button
                 onClick={handleReset}
-                disabled={resetting || monitoredPorts.length === 0}
+                disabled={resetting || monitoredPorts.length === 0 || (local && sendingCommand)}
                 title="Reconnect serial monitoring for all monitored devices (useful if connection is stuck)"
                 className={`${buttonStyles.button} ${buttonStyles.warning} ${buttonStyles.medium}`}
               >
@@ -1258,7 +1434,7 @@ const RecorderDevices = ({ enabled }) => {
               <button
                 onClick={handleAutoConfig}
                 disabled={sendingCommand || selectedPorts.length === 0}
-                title="Set WiFi SSID/password, custom upload host/port, save, and reboot on selected devices (waits for device response after each command)"
+                title="Set Wi-Fi and upload host on selected devices, then save and reboot"
                 className={`${buttonStyles.button} ${buttonStyles.success} ${buttonStyles.medium}`}
               >
                 <Zap className="iconSmall" />
@@ -1341,7 +1517,7 @@ const RecorderDevices = ({ enabled }) => {
           >
             {monitorMessages
               .filter(msg =>
-                selectedPorts.length === 0 ||
+                (!local && selectedPorts.length === 0) ||
                 selectedPorts.includes(msg.port)
               )
               .map((msg, idx) => (
@@ -1364,7 +1540,7 @@ const RecorderDevices = ({ enabled }) => {
               ))}
 
             {monitorMessages.filter(msg =>
-              selectedPorts.length === 0 ||
+              (!local && selectedPorts.length === 0) ||
               selectedPorts.includes(msg.port)
             ).length === 0 && (
               <div className="centeredContent mutedText smallText">
@@ -1383,7 +1559,7 @@ const RecorderDevices = ({ enabled }) => {
         <div className="gridTwo">
           {devices.length === 0 ? (
             <div className={cardStyles.card}>
-              No USB recorders connected. Connect a device and refresh.
+              {local ? 'Select an Echo or Tango with Connect USB Device.' : 'No USB recorders connected. Connect a device and refresh.'}
             </div>
           ) : (
             [...devices].sort((a, b) => comparePorts(a.port, b.port)).map((device) => {
@@ -1391,7 +1567,7 @@ const RecorderDevices = ({ enabled }) => {
               const port = allSerialPorts?.find(p => p.port === device.port) || device;
               const isEsp32 = true; // All devices in inventory are ESP32 devices
               const busyStatus = deviceBusy[device.port];
-              const disableActions = !enabled || Boolean(busyStatus);
+              const disableActions = !enabled || Boolean(busyStatus) || (local && (sendingCommand || resetting));
               const config = configByPort[device.port];
               const firmware = typeof config?.firmware === 'string' ? config.firmware : '';
               const wifiNetworks = Array.isArray(config?.wifi) ? config.wifi : [];
@@ -1523,11 +1699,12 @@ const RecorderDevices = ({ enabled }) => {
                     )}
                     {/* Delete Button */}
                     <button
-                      onClick={() => handleDeleteRecorder(device.port)}
+                      onClick={() => local ? disconnect(device.port) : handleDeleteRecorder(device.port)}
+                      disabled={local && (sendingCommand || resetting)}
                       className={`${buttonStyles.button} ${buttonStyles.danger} ${buttonStyles.icon}`}
-                      title={`Delete recorder on port ${device.port}`}
+                      title={local ? `Disconnect ${device.port}` : `Delete recorder on port ${device.port}`}
                     >
-                      <Trash2 className="iconSmall" />
+                      {local ? <Usb className="iconSmall" /> : <Trash2 className="iconSmall" />}
                     </button>
                   </div>
                 </div>
@@ -1856,6 +2033,7 @@ const RecorderDevices = ({ enabled }) => {
                           ...prev,
                           [device.port]: isExpanding
                         }));
+                        if (local) return;
                         // Fetch reboot history and serial data when expanding
                         if (isExpanding) {
                           fetchRebootHistory(device.port, macAddress);
@@ -2907,7 +3085,7 @@ const RecorderDevices = ({ enabled }) => {
                     </progress>
                   </div>
                   {flashProgress.message && (
-                    <div className={`${noticeStyles.notice} ${noticeStyles.error}`}>
+                    <div className={`${noticeStyles.notice} ${noticeStyles[flashProgress.status === 'completed' ? 'success' : 'info']}`}>
                       {flashProgress.message}
                     </div>
                   )}
