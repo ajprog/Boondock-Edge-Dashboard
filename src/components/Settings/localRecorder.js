@@ -18,6 +18,9 @@ export function mergeTelemetry(previous, line, timestamp) {
   const next = mac && previous.mac && mac !== previous.mac ? {} : { ...previous };
   if (mac) next.mac = mac;
   const entry = { data, timestamp };
+  if (data.ty === 'audio' && Array.isArray(data.db)) {
+    next.audio = [...(next.audio || []), entry].slice(-6);
+  }
   if (data.ty === 'short') next.short = entry;
   if (data.ty === 'config') {
     next.config = { ...next.config, timestamp, data: { ...next.config?.data, ...data } };
@@ -78,8 +81,9 @@ export class LocalRecorder {
         partial = lines.pop().slice(-65536);
         for (const line of lines) {
           if (!line.trim()) continue;
-          const timestamp = this.log(line);
-          this.telemetry = mergeTelemetry(this.telemetry, line, timestamp);
+          const next = mergeTelemetry(this.telemetry, line, new Date().toISOString());
+          if (next.audio === this.telemetry.audio || !next.audio) this.log(line);
+          this.telemetry = next;
         }
       }
     } catch (err) {

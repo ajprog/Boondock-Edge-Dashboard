@@ -1,3 +1,4 @@
+import { rememberPassword } from './autoConfigPassword';
 import React, { useCallback, useEffect, useState } from 'react';
 import { RefreshCw, Save, Wifi, WifiOff } from 'lucide-react';
 import { toast } from 'react-toastify';
@@ -65,6 +66,7 @@ const WifiSettings = () => {
       };
       if (form.password) payload.password = form.password;
       const { data } = await api.patch('/settings/wifi', payload);
+      if (payload.password) rememberPassword(data.ssid, payload.password);
       setForm((previous) => ({
         ...previous,
         ssid: data.ssid || '',

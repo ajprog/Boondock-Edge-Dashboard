@@ -1,3 +1,4 @@
+import { rememberPassword } from './Settings/autoConfigPassword';
 import api, { configureApiAuth } from '../utils/apiClient';
 import React, {
   createContext,
@@ -18,6 +19,7 @@ const SENSITIVE_CACHE_KEYS = [
 const PREFERENCE_SECTIONS = new Set(['inbox', 'reports']);
 
 export const clearSensitiveSession = () => {
+  rememberPassword();
   localStorage.removeItem('user');
   localStorage.removeItem('name');
   localStorage.removeItem('token');
@@ -95,6 +97,7 @@ export const AuthProvider = ({ children }) => {
   }, [logout, token]);
 
   const login = useCallback((userData) => {
+    rememberPassword();
     setToken(userData.token);
     localStorage.setItem('token', userData.token);
     persistUser(userData);

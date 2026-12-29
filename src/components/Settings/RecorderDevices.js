@@ -1,3 +1,5 @@
+import { autoConfigPassword, rememberPassword } from './autoConfigPassword';
+import RecorderLevels from './RecorderLevels';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LocalRecorder } from './localRecorder';
 import api from '../../utils/apiClient';
@@ -368,6 +370,7 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
           ...prev,
           [port]: {
             mac: data.mac,
+            audio: data.audio,
             short: data.short,
             health: data.health,
             config: data.config,
@@ -810,7 +813,9 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
 
   const configureLocal = async event => {
     event.preventDefault();
-    const password = event.currentTarget.elements.password.value;
+    const password = event.currentTarget.elements.password.value || autoConfigPassword(wifi.ssid);
+    if (!password) return;
+    rememberPassword(wifi.ssid, password);
     wifiDialog.current.close();
     setSendingCommand(true);
     try {
@@ -1355,7 +1360,8 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
             <h3>Auto Config</h3>
             <p>Configure {wifi.ports.join(', ')} for {wifi.ssid} and {wifi.host_ip}:{wifi.host_port}, save and reboot.</p>
             <label>Wi-Fi password
-              <input className={formStyles.input} name="password" type="password" required autoComplete="off" />
+              <input className={formStyles.input} name="password" type="password" required={!autoConfigPassword(wifi.ssid)} autoComplete="off"
+                placeholder={autoConfigPassword(wifi.ssid) ? 'Using saved password for this session. Type to replace.' : ''} />
             </label>
             <div className="rowWrap">
               <button type="button" className={buttonStyles.button} onClick={() => wifiDialog.current.close()}>Cancel</button>
@@ -1581,11 +1587,6 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
               const reportedFirmware = getReportedFirmware(telemetry, status);
               const isRecording = status.record === true;
               const isUploading = status.upload === true;
-              const audioData = status.audio || {};
-              const minDb = audioData.minDb || -80;
-              const maxDb = audioData.maxDb || 0;
-              const currentDb = audioData.currentDb || -80;
-              
               const { macAddress, channelName } = recorderIdentity.get(device.port);
               const ipAddress = short?.ip ?? system?.ip ?? status.ip;
               const wifiStatus = short?.wi ?? system?.wi ?? status.wifi;
@@ -1636,21 +1637,6 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
                 return `${days} day${days !== 1 ? 's' : ''} ago`;
               };
               
-              // Normalize audio levels for display (-80 dB to 20 dB range)
-              const audioRange = 100; //  (100 dB span)
-              const minPercent = Math.max(0, Math.min(100, ((minDb + 80) / audioRange) * 100));
-              const maxPercent = Math.max(0, Math.min(100, ((maxDb + 80) / audioRange) * 100));
-              const currentPercent = Math.max(0, Math.min(100, ((currentDb + 80) / audioRange) * 100));
-              
-              // Calculate threshold
-              const threshold = status.threshold;
-              let thresholdDb = null;
-              let thresholdPercent = null;
-              if (threshold !== undefined && typeof threshold === 'number') {
-                thresholdDb = threshold - 80.0; // -80 to -20 dB range
-                thresholdPercent = Math.max(0, Math.min(100, thresholdDb * 100));
-              }
-
               return (
                 <div key={device.port} className={`${cardStyles.card} ${cardStyles.compact}`}>
                 {/* Compact Header with Uptime */}
@@ -1868,84 +1854,15 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
                 )}
                 
                 <div className="stack">
-                  {/* Audio Level Bar - Compact */}
-                  {status.audio && Object.keys(status.audio).length > 0 && (minDb !== -80 || maxDb !== 0 || currentDb !== -80) && (
-                    <div >
-                      <div className="rowBetween">
-                        <span className="mutedText tinyText">🔊 Audio Level</span>
-                        <span className="mutedText tinyText">
-                          {typeof currentDb === 'number' ? currentDb.toFixed(1) : 'N/A'} dB <span className="mutedText smallText">(min: {typeof minDb === 'number' ? minDb.toFixed(1) : 'N/A'}, max: {typeof maxDb === 'number' ? maxDb.toFixed(1) : 'N/A'})</span>
-                        </span>
-                      </div>
-                      <div >
-                        <div >
-                          {/* Bar below threshold (gray) */}
-                          {thresholdPercent !== null && (
-                            <div
-                              
-                              style={{ width: `${Math.min(thresholdPercent, currentPercent)}%` }}
-                            />
-                          )}
-                          {/* Bar above threshold (orange) */}
-                          {thresholdPercent !== null && currentPercent > thresholdPercent ? (
-                            <div
-                              
-                              style={{ 
-                                left: `${thresholdPercent}%`,
-                                width: `${currentPercent - thresholdPercent}%`
-                              }}
-                            />
-                          ) : thresholdPercent === null ? (
-                            // Fallback if no threshold: use old color logic
-                            <div
-                              
-                              style={{ width: `${currentPercent}%` }}
-                            />
-                          ) : (
-                            // Current dB is below threshold, show gray
-                            <div
-                              
-                              style={{ width: `${currentPercent}%` }}
-                            />
-                          )}
-                          {/* Threshold marker */}
-                          {thresholdPercent !== null && (
-                            <div
-                              
-                              style={{ left: `${thresholdPercent}%` }}
-                            />
-                          )}
-                          {/* Current audio level marker */}
-                          <div
-                            
-                            style={{ left: `${currentPercent}%` }}
-                          />
-                        </div>
-                      </div>
-                      {/* Threshold and Dynamic Range in one row */}
-                      <div className="gridTwo">
-                        {/* Threshold Setting */}
-                        {threshold !== undefined && thresholdDb !== null && (
-                          <div className="row">
-                            <span className="mutedText smallText">Threshold:</span>
-                            <span className="pill pillWarning">
-                              {thresholdDb.toFixed(1)} dB ({threshold})
-                            </span>
-                          </div>
-                        )}
-                        {/* Dynamic Range Utilization */}
-                        {(averageDynamicRange !== undefined && averageDynamicRange !== null) && (
-                          <div className="row">
-                            <span className="mutedText smallText">Dynamic Range:</span>
-                            <span className="pill pillAccent">
-                              {averageDynamicRange.toFixed(0)}%{dynamicRangeRating ? ` (${dynamicRangeRating})` : ''}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    </div>
+                  <RecorderLevels key={macAddress || device.port} port={device.port} send={send}
+                    frames={telemetry?.audio} short={short} threshold={telemetry?.config?.data?.ath ?? status.threshold}
+                    suspended={Boolean(busyStatus) || resetting || sendingCommand} />
+                  {averageDynamicRange != null && (
+                    <span className="mutedText smallText">
+                      Dynamic range {averageDynamicRange.toFixed(0)}% {dynamicRangeRating}
+                    </span>
                   )}
-                  
+
                   {/* Device Status Info - Compact Grid */}
                   {(status.recorded !== undefined || status.uploaded !== undefined) && (
                     <div >

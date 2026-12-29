@@ -138,3 +138,16 @@ test('local configuration uses serial only and masks the password in sent and ec
   expect(api.post).not.toHaveBeenCalled();
   await session.close();
 });
+
+test('audio frames do not flood the console and are cleared on recorder change', async () => {
+  const device = serialPort();
+  const session = new LocalRecorder('test', device, jest.fn());
+  await session.open();
+  const line = JSON.stringify({ ty: 'audio', mc: 'ABCDEF012345', db: Array(10).fill(-42) });
+  device.receive((line + '\n').repeat(10));
+  await new Promise(resolve => require('timers').setImmediate(resolve));
+  expect(session.messages).toHaveLength(0);
+  expect(session.telemetry.audio).toHaveLength(6);
+  expect(mergeTelemetry(session.telemetry, '{"ty":"short","mc":"123456ABCDEF"}', 'now').audio).toBeUndefined();
+  await session.close();
+});
