@@ -105,7 +105,6 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
   const [refreshing, setRefreshing] = useState(false);
   const [notification, setNotification] = useState(null);
   const [deviceBusy, setDeviceBusy] = useState({});
-  const [configByPort, setConfigByPort] = useState({});
   const [allSerialPorts, setAllSerialPorts] = useState(null);
   const devices = useMemo(() => allSerialPorts === null ? inventory
     : inventory.filter(({ port }) => allSerialPorts.some((serial) => serial.port === port)), [inventory, allSerialPorts]);
@@ -209,70 +208,6 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
     });
   }, []);
 
-  const loadConfigsForPorts = useCallback(async (ports, reset = false) => {
-    if (!ports || ports.length === 0) {
-      if (reset) {
-        setConfigByPort({});
-      }
-      return;
-    }
-
-    const tasks = ports.map(async (port) => {
-      try {
-        const response = await api.get(`/recorders/config`, { 
-          params: { port },
-          // Suppress error responses (404 is expected when no config exists)
-          validateStatus: () => true
-        });
-        
-        // Handle successful response
-        if (response.status === 200 || response.status === 201) {
-          const config = response.data?.config ?? null;
-          return { port, config };
-        }
-        
-        // Handle 404 - normal case when no config saved
-        if (response.status === 404) {
-          return { port, config: null };
-        }
-        
-        // Handle other errors
-        throw { port, error: new Error(`HTTP ${response.status}`) };
-      } catch (error) {
-        throw { port, error };
-      }
-    });
-
-    const results = await Promise.allSettled(tasks);
-
-    setConfigByPort((prev) => {
-      const base = reset ? {} : { ...prev };
-      results.forEach((result) => {
-        if (result.status === 'fulfilled') {
-          const { port, config } = result.value;
-          if (config !== null && config !== undefined) {
-            base[port] = config;
-          } else if (reset) {
-            delete base[port];
-          }
-        } else {
-          const failedPort = result.reason?.port;
-          if (reset && failedPort && Object.prototype.hasOwnProperty.call(base, failedPort)) {
-            delete base[failedPort];
-          }
-          // Only log actual errors, not 404s
-          if (result.reason?.error) {
-            const errorMsg = result.reason.error?.message || '';
-            if (!errorMsg.includes('404')) {
-              console.warn('Failed to load recorder config:', failedPort, result.reason.error);
-            }
-          }
-        }
-      });
-      return base;
-    });
-  }, []);
-
   const fetchAllSerialPorts = useCallback(async () => {
     try {
       const response = await api.get(`/recorders/serial-ports`);
@@ -299,7 +234,6 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
       setDevices([]);
       setLoading(false);
       setError(null);
-      setConfigByPort({});
       return;
     }
 
@@ -312,7 +246,6 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
       const response = await api.get(`/recorders/devices`);
       const deviceList = response.data?.devices || [];
       setDevices(deviceList);
-      await loadConfigsForPorts(deviceList.map((device) => device.port), true);
       setError(null);
     } catch (err) {
       setError(err.response?.data?.message || 'Unable to load Boondock Edge devices.');
@@ -320,7 +253,7 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [enabled, loadConfigsForPorts]);
+  }, [enabled]);
 
   const fetchChannels = useCallback(async () => {
     try {
@@ -948,7 +881,6 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
       const response = await api.post(`/recorders/refresh`);
       const deviceList = response.data?.devices || [];
       setDevices(deviceList);
-      await loadConfigsForPorts(deviceList.map((device) => device.port), true);
       await fetchAllSerialPorts();
     } catch (err) {
       setError(err.response?.data?.message || 'Recorder discovery failed.');
@@ -1222,33 +1154,6 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
       stopProgressPolling();
     };
   }, [stopProgressPolling]);
-
-  const fetchStoredConfig = useCallback(async (port) => {
-    try {
-      const response = await api.get(`/recorders/config`, { params: { port } });
-      const config = response.data?.config;
-      if (config !== null && config !== undefined) {
-        setConfigByPort((prev) => ({ ...prev, [port]: config }));
-        return config;
-      }
-      return null;
-    } catch (err) {
-      if (err?.response?.status === 404) {
-        setConfigByPort((prev) => {
-          if (!(port in prev)) {
-            return prev;
-          }
-          const next = { ...prev };
-          delete next[port];
-          return next;
-        });
-        return null;
-      }
-      throw err;
-    }
-  }, []);
-
-
 
   useEffect(() => {
     const dialog = firmwareUploadDialogRef.current;
@@ -1565,10 +1470,6 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
               const isEsp32 = true; // All devices in inventory are ESP32 devices
               const busyStatus = deviceBusy[device.port];
               const disableActions = !enabled || Boolean(busyStatus) || (local && (sendingCommand || resetting));
-              const config = configByPort[device.port];
-              const firmware = typeof config?.firmware === 'string' ? config.firmware : '';
-              const wifiNetworks = Array.isArray(config?.wifi) ? config.wifi : [];
-              const primaryWifi = wifiNetworks.length > 0 && typeof wifiNetworks[0]?.ssid === 'string' ? wifiNetworks[0].ssid : '';
               const description = device.description || port.description || '';
 
               const telemetry = serialData[device.port];
