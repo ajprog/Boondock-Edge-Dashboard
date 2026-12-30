@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import buttons from '../ui/Button.module.css';
 
 const percent = db => Math.max(0, Math.min(100, db + 80));
+const graphPercent = db => Math.max(0, Math.min(100, (db + 80) * 100 / 65));
+const graphTicks = [-15, -30, -40, -50, -60, -70, -80];
 const format = db => Number.isFinite(db) ? db.toFixed(1) : '—';
 const colors = ['#21996b', '#e78621', '#dc3535'];
 
@@ -31,7 +33,7 @@ function History({ points, seconds, threshold, now }) {
   for (const point of points) {
     const x = 600 * (1 - (now - point.time) / (seconds * 1000));
     if (x < 0) continue;
-    const y = 100 - percent(point.db);
+    const y = 100 - graphPercent(point.db);
     const start = last && point.time - last.time < 400 ? last.xy : [x, y];
     paths[point.state] += `M${start.join(' ')}L${x.toFixed(2)} ${y.toFixed(1)}`;
     last = { time: point.time, xy: [x.toFixed(2), y.toFixed(1)] };
@@ -39,13 +41,14 @@ function History({ points, seconds, threshold, now }) {
   return (
     <div>
       <div style={{ display: 'flex', gap: 8 }}>
-        <div className="tinyText mutedText" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
-          {[20, 0, -20, -40, -60, -80].map(v => <span key={v}>{v}</span>)}
+        <div className="tinyText mutedText" style={{ position: 'relative', width: 24, flexShrink: 0, height: 120, marginBlock: 6 }}>
+          {graphTicks.map(v => <span key={v} style={{ position: 'absolute', top: `${100 - graphPercent(v)}%`, right: 0, transform: 'translateY(-50%)' }}>{v}</span>)}
         </div>
         <svg role="img" aria-label={`Audio level in dB over ${seconds} seconds`} viewBox="0 0 600 100"
           preserveAspectRatio="none" style={{ width: '100%', height: 120, marginBlock: 6, overflow: 'visible' }}>
-          {[0, 20, 40, 60, 80, 100].map(y => <path key={y} d={`M0 ${y}H600`} stroke="currentColor" opacity=".15" />)}
-          {threshold != null && <path d={`M0 ${100 - percent(threshold)}H600`} stroke="currentColor" strokeDasharray="6 5" />}
+          {graphTicks.map(v => <path key={v} d={`M0 ${100 - graphPercent(v)}H600`} stroke="currentColor" opacity=".15" />)}
+          {threshold != null && threshold >= -80 && threshold <= -15 &&
+            <path d={`M0 ${100 - graphPercent(threshold)}H600`} stroke="currentColor" strokeDasharray="6 5" />}
           {paths.map((d, i) => d && <path key={i} d={d} stroke={colors[i]} strokeWidth="2" fill="none"
             strokeLinecap="round" vectorEffect="non-scaling-stroke" />)}
         </svg>
