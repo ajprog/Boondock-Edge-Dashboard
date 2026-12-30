@@ -9,8 +9,12 @@ export function appendFrames(previous, frames) {
   const points = previous.slice();
   for (const { timestamp, data } of frames) {
     const end = Date.parse(timestamp);
-    if (!Number.isFinite(end) || end <= (points.at(-1)?.time ?? 0) ||
-        !Array.isArray(data?.db) || data.db.length !== 10 || !data.db.every(Number.isFinite)) continue;
+    if (!Number.isFinite(end) || !Array.isArray(data?.db) ||
+        data.db.length !== 10 || !data.db.every(Number.isFinite)) {
+      console.debug('Invalid recorder audio frame', { timestamp, samples: data?.db });
+      continue;
+    }
+    if (end <= (points.at(-1)?.time ?? 0)) continue;
     const start = Math.max(points.at(-1)?.time ?? 0, end - 1000);
     data.db.forEach((db, i) => {
       const flag = 1 << i;

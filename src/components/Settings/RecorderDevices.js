@@ -414,7 +414,7 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
     fetchRebootCounts();
   }, [local, fetchDevices, fetchAllSerialPorts, fetchFirmwares, fetchChannels, fetchRebootCounts]);
 
-  const fetchMonitorMessages = useCallback(async () => {
+  const fetchMonitorMessages = useCallback(async (snapshot) => {
     if (!enabled) {
       return;
     }
@@ -429,18 +429,17 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
           [t.config, t.health?.system, t.health?.recording, t.short].filter(Boolean)
             .map(entry => ({ port, data: entry.data })));
       } else {
-        const ports = devices.map(({ port }) => port).filter(Boolean);
-        const requestedPorts = ports.length ? ports : [undefined];
-        const responses = await Promise.allSettled(requestedPorts.map((port) =>
-          api.get('/recorders/monitor/messages', { params: { port, limit: 100 } })
-        ));
-        if (responses.every(({ status }) => status === 'rejected')) return;
-        messages = responses.flatMap((response) =>
-          response.status === 'fulfilled' ? (response.value.data?.messages || []) : []
-        );
-        const failedPorts = new Set(requestedPorts.filter((_, index) => responses[index].status === 'rejected'));
-        setMonitorMessages((previous) => [...previous.filter(({ port }) => failedPorts.has(port)), ...messages]
-          .sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || '')));
+        messages = snapshot.messages || [];
+        setMonitorMessages(messages);
+        const telemetry = snapshot.telemetry || {};
+        setSerialData(Object.fromEntries(Object.entries(telemetry).map(([port, data]) =>
+          [port, { ...data, errorLogs: data.error_logs || [] }])));
+        setAllSerialPorts(previous => JSON.stringify(previous) === JSON.stringify(snapshot.ports) ? previous : snapshot.ports);
+        const attached = new Set((snapshot.ports || []).map(({ port }) => port));
+        setMonitoredPorts((snapshot.devices || []).filter(d => d.monitor_flag && d.monitoring_active && attached.has(d.port)).map(d => d.port));
+        messages = Object.entries(telemetry).flatMap(([port, t]) =>
+          [t.config, t.health?.system, t.health?.recording, t.short].filter(Boolean)
+            .map(entry => ({ port, data: entry.data })));
       }
 
       // Parse JSON messages to extract device status (handles new message types: short, performance, config)
@@ -449,8 +448,8 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
         try {
           // Try to parse JSON from the message
           const jsonMatch = msg.message?.match(/\{[\s\S]*\}/);
-          if (local || jsonMatch) {
-            const jsonData = local ? msg.data : JSON.parse(jsonMatch[0]);
+          if (msg.data || jsonMatch) {
+            const jsonData = msg.data || JSON.parse(jsonMatch[0]);
             if (jsonData && typeof jsonData === 'object') {
               const port = msg.port;
               const messageType = jsonData.ty; // Type: "short", "performance", or "config"
@@ -619,7 +618,7 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
       // Silently fail - monitoring might not be active
       console.debug('Failed to fetch monitor messages:', err);
     }
-  }, [enabled, devices, local, sessions]);
+  }, [enabled, local, sessions]);
 
   const fetchMonitorStatus = useCallback(async () => {
     if (!enabled) {
@@ -913,36 +912,28 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
       return;
     }
 
-    // Start polling for messages and status; keep all device cards updating (no need to expand)
     setMessagesPolling(true);
-    fetchMonitorMessages();
-    if (local) {
-      const timer = setInterval(fetchMonitorMessages, 500);
-      return () => clearInterval(timer);
-    }
-    fetchMonitorStatus();
-    // Fetch serial data for all devices immediately so cards show stats as soon as you're on Settings > Devices
-    devices.forEach((device) => {
-      if (device?.port) fetchSerialData(device.port);
-    });
-
-    // Poll every 2 seconds so Recordings/Uploaded/Refreshed keep updating on the page
-    messagesPollTimerRef.current = setInterval(() => {
-      fetchAllSerialPorts();
-      fetchMonitorMessages();
-      fetchMonitorStatus();
-      devices.forEach((device) => {
-        if (device?.port) fetchSerialData(device.port);
-      });
-    }, 2000);
-
-    return () => {
-      if (messagesPollTimerRef.current) {
-        clearInterval(messagesPollTimerRef.current);
-        messagesPollTimerRef.current = null;
+    let active = true;
+    let timer;
+    const poll = async () => {
+      try {
+        if (local) await fetchMonitorMessages();
+        else {
+          const { data } = await api.get('/recorders/monitor/status', { params: { snapshot: 1 } });
+          if (active) await fetchMonitorMessages(data);
+        }
+      } catch (err) {
+        console.debug('Recorder polling failed:', err);
+      } finally {
+        if (active) timer = setTimeout(poll, local ? 500 : 2000);
       }
     };
-  }, [enabled, local, fetchAllSerialPorts, fetchMonitorMessages, fetchMonitorStatus, fetchSerialData, devices]);
+    poll();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [enabled, local, fetchMonitorMessages]);
 
 
   const handleRefresh = async () => {
