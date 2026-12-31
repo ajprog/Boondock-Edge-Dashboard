@@ -1025,56 +1025,50 @@ const RecorderSession = ({ enabled, local, setLocal }) => {
     }
   };
 
-  const pollFlashProgress = useCallback(async (port) => {
-    if (!port) return;
-
-    try {
-      const response = await api.get(`/recorders/flash/progress`, {
-        params: { port }
-      });
-      const progress = response.data || {};
-      setFlashProgress(progress);
-
-      // If completed or failed, stop polling
-      if (progress.status === 'completed' || progress.status === 'failed') {
-        if (flashProgressTimerRef.current) {
-          clearInterval(flashProgressTimerRef.current);
-          flashProgressTimerRef.current = null;
-        }
-        clearDeviceBusyState(port);
-        
-        if (progress.status === 'completed') {
-          setNotification({ type: 'success', text: 'Firmware flashed successfully!' });
-        } else {
-          setNotification({ type: 'error', text: progress.message || 'Flash operation failed.' });
-        }
-      }
-    } catch (err) {
-      console.error('Failed to poll flash progress:', err);
-    }
-  }, [clearDeviceBusyState]);
-
-  const startProgressPolling = useCallback((port) => {
-    // Clear any existing timer
-    if (flashProgressTimerRef.current) {
-      clearInterval(flashProgressTimerRef.current);
-    }
-    
-    // Poll immediately
-    pollFlashProgress(port);
-    
-    // Then poll every 500ms
-    flashProgressTimerRef.current = setInterval(() => {
-      pollFlashProgress(port);
-    }, 500);
-  }, [pollFlashProgress]);
-
   const stopProgressPolling = useCallback(() => {
-    if (flashProgressTimerRef.current) {
-      clearInterval(flashProgressTimerRef.current);
-      flashProgressTimerRef.current = null;
+    const session = flashProgressTimerRef.current;
+    flashProgressTimerRef.current = null;
+    if (session) {
+      clearTimeout(session.timer);
+      session.controller.abort();
     }
   }, []);
+
+  const startProgressPolling = useCallback((port) => {
+    stopProgressPolling();
+    if (!port) return;
+
+    const session = { timer: null, controller: new AbortController() };
+    flashProgressTimerRef.current = session;
+    const active = () => flashProgressTimerRef.current === session;
+
+    const poll = async () => {
+      if (!active()) return;
+      try {
+        const response = await api.get(`/recorders/flash/progress`, {
+          params: { port },
+          signal: session.controller.signal
+        });
+        if (!active()) return;
+        const progress = response.data || {};
+        setFlashProgress(progress);
+        if (progress.status === 'completed' || progress.status === 'failed') {
+          stopProgressPolling();
+          clearDeviceBusyState(port);
+          if (progress.status === 'completed') {
+            setNotification({ type: 'success', text: 'Firmware flashed successfully!' });
+          } else {
+            setNotification({ type: 'error', text: progress.message || 'Flash operation failed.' });
+          }
+          return;
+        }
+      } catch (err) {
+        if (active()) console.error('Failed to poll flash progress:', err);
+      }
+      if (active()) session.timer = setTimeout(poll, 1000);
+    };
+    poll();
+  }, [clearDeviceBusyState, stopProgressPolling]);
 
   const flashTelemetry = serialData[flashModal.port];
   const reportedFirmware = getReportedFirmware(flashTelemetry, getStatusForMac(flashTelemetry, deviceStatus[flashModal.port]));
